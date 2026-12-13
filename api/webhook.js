@@ -20,6 +20,12 @@ async function notifyAdmin(adminId, text) {
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(200).send('OK');
+  
+  // Проверка секрета от Telegram
+  const secret = req.headers['x-telegram-bot-api-secret-token'];
+  if (process.env.WEBHOOK_SECRET && secret !== process.env.WEBHOOK_SECRET) {
+    return res.status(401).send('Unauthorized');
+  }
 
   const update = req.body;
   const msg = update.message;
