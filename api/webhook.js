@@ -1,182 +1,239 @@
-import { getRaffle, setRaffle, deleteRaffle } from '../lib/store.js';
-import { tg, editMsg, sendMsg } from '../lib/telegram.js';
-import { parseTime } from '../lib/timer.js';
+import { kv } from '@vercel/kv';
 
+const BOT_TOKEN = process.env.BOT_TOKEN;
 const ADMIN_IDS = (process.env.ADMIN_IDS || '').split(',').map(Number);
 
-// Хранилище известных групп
-const knownGroups = new Map();
-
-// Пошаговое создание перебива
-const creationSteps = new Map();
-
-function rememberGroup(chatId, title) {
-  knownGroups.set(chatId, title);
+// === TELEGRAM API ===
+async function tg(method, params) {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+    return await res.json();
+  } catch (e) {
+    console.error('TG API Error:', e);
+    return { ok: false };
+  }
 }
 
-async function notifyAdmin(adminId, text) {
-  await sendMsg(adminId, text);
+async function sendMsg(chatId, text) {
+  return tg('sendMessage', { chat_id: chatId, text, parse_mode: 'Markdown' });
 }
 
-export default async function handler(req, res) {
-  if (req.method !== 'POST') return res.status(200).send('OK');
+async function editMsg(chatId, msgId, text) {
+  return tg('editMessageText', { chat_id: chatId, message_id: msgId, text, parse_mode: 'Markdown' });
+}
+
+// === STORAGE ===
+async function getRaffle(key) {
+  try {
+    return await kv.get(key);
+  } catch (e) {
+    console.error('KV Get Error:', e);
+    return null;
+  }
+}
+
+async function setRaffle(key, data) {
+  try {
+    await kv.set(key, data, { ex: 7200 });
+  } catch (e) {
+    console.error('KV Set Error:', e);
+  }
+}
+
+async function deleteRaffle(key) {
+  try {
+    await kv.del(key);
+  } catch (e) {
+    console.error('KV Del Error:', e);
+  }
+}
+
+// === TIME PARSER ===
+function parseTime(str) {
+  if (!str) return null;
+  str = str.toLowerCase().trim();
   
+  const units = { 'час': 3600, 'минут': 60, 'секунд': 1, 'мин': 60, 'сек': 1, 'ч': 3600 };
+  for (const [word, mult] of Object.entries(units)) {
+    const match = str.match(new RegExp(`(\\d+)\\s*${word}`));
+    if (match) return parseInt(match[1]) * mult;
+  }
+  
+  const parts = str.split(':').map(Number);
+  if (parts.some(isNaN)) return null;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 1) return parts[0];
+  
+  return null;
+}
 
-  const update = req.body;
+// === MAIN HANDLER ===
+export default async function handler(req, res) {
+  console.log('Webhook received:', req.method);
+  
+  if (req.method !== 'POST') {
+    return res.status(200).json({ ok: true });
+  }
+
+  let update;
+  try {
+    update = req.body;
+  } catch (e) {
+    console.error('Parse error:', e);
+    return res.status(200).json({ ok: true });
+  }
+
+  if (!update) {
+    return res.status(200).json({ ok: true });
+  }
+
   const msg = update.message;
-  if (!msg?.chat && !update.callback_query) return res.status(200).send('OK');
+  const callbackQuery = update.callback_query;
 
-  const chatId = msg?.chat?.id || update.callback_query?.message?.chat?.id;
-  const userId = msg?.from?.id || update.callback_query?.from?.id;
-  const text = msg?.text || '';
+  // Обработка callback кнопок
+  if (callbackQuery) {
+    const cbChatId = callbackQuery.message.chat.id;
+    const cbUserId = callbackQuery.from.id;
+    const data = callbackQuery.data;
+
+    await tg('answerCallbackQuery', { callback_query_id: callbackQuery.id });
+
+    if (data.startsWith('step_group:') && ADMIN_IDS.includes(cbUserId)) {
+      const targetChatId = parseInt(data.split(':')[1]);
+      await setRaffle(`step:${cbUserId}`, { step: 'name', targetChatId });
+      await sendMsg(cbChatId, '📝 *Шаг 2/5:* Введи название перебива:\n\n_Пример: NFT Розыгрыш 🎁_');
+    }
+
+    return res.status(200).json({ ok: true });
+  }
+
+  if (!msg || !msg.chat) {
+    return res.status(200).json({ ok: true });
+  }
+
+  const chatId = msg.chat.id;
+  const userId = msg.from ? msg.from.id : 0;
+  const text = msg.text || '';
   const isAdmin = ADMIN_IDS.includes(userId);
 
+  console.log('Message from:', userId, 'Text:', text, 'IsAdmin:', isAdmin);
+
   // Игнорируем системные сообщения
-  if (msg && (!msg.text || msg.new_chat_members || msg.left_chat_member || msg.pinned_message)) {
-    return res.status(200).send('OK');
+  if (!text || msg.new_chat_members || msg.left_chat_member || msg.pinned_message) {
+    return res.status(200).json({ ok: true });
   }
 
-  // === ЗАПОМИНАНИЕ ГРУППЫ ===
-  if (msg && msg.chat.type !== 'private' && msg.chat.title) {
-    rememberGroup(chatId, msg.chat.title);
+  // === /start или /help ===
+  if (isAdmin && (text === '/start' || text === '/help')) {
+    await sendMsg(chatId, `🤖 *ПЕРЕБИВ БОТ* 🤖\n\n/new - создать перебив\n/cancel - отменить\n/status - статус\n/time <время> - изменить время\n/stars <число> - цена в звёздах\n/winner - объявить победителя\n/restart - перезапустить\n/groups - список групп`);
+    return res.status(200).json({ ok: true });
   }
 
-  // === /help или /start - СПРАВКА ===
-  if (isAdmin && (text === '/help' || text === '/start')) {
-    const helpText = `🤖 *ПЕРЕБИВ БОТ - КОМАНДЫ* 🤖\n\n📋 *Управление перебивом:*\n/new - создать новый перебив (пошагово)\n/cancel - отменить активный перебив\n/status - статус текущего перебива\n\n⏱️ *Настройки времени:*\n/time <время> - изменить время перебива\n/addtime <время> - добавить время к текущему\n\n⭐ *Звёзды (цена сообщения):*\n/stars <число> - установить цену в звёздах\n/stars 0 - сделать бесплатным\n\n🎯 *Дополнительно:*\n/winner - вручную объявить победителя\n/restart - перезапустить перебив с теми же настройками\n/groups - список известных групп\n\n💡 *Примеры:*\n/time 1 минута\n/stars 5\n/addtime 30 секунд`;
-    await sendMsg(chatId, helpText);
-    return res.status(200).send('OK');
-  }
-
-  // === /groups - СПИСОК ГРУПП ===
+  // === /groups ===
   if (isAdmin && text === '/groups') {
-    if (knownGroups.size === 0) {
-      await sendMsg(chatId, '❌ Я не знаю ни одной группы.\n\nПерешли мне сообщение из группы, где я админ.');
-      return res.status(200).send('OK');
+    const groups = await getRaffle('known_groups') || {};
+    if (Object.keys(groups).length === 0) {
+      await sendMsg(chatId, '❌ Нет известных групп. Перешли сообщение из группы.');
+    } else {
+      let list = '📋 *Группы:*\n\n';
+      for (const [id, title] of Object.entries(groups)) {
+        list += `• ${title}\n`;
+      }
+      await sendMsg(chatId, list);
     }
-
-    let list = '📋 *Известные группы:*\n\n';
-    for (const [id, title] of knownGroups) {
-      list += `• ${title} (ID: ${id})\n`;
-    }
-    await sendMsg(chatId, list);
-    return res.status(200).send('OK');
+    return res.status(200).json({ ok: true });
   }
 
-  // === /new - НАЧАЛО ПОШАГОВОГО СОЗДАНИЯ ===
-  if (isAdmin && msg?.chat?.type === 'private' && text === '/new') {
-    if (knownGroups.size === 0) {
-      await sendMsg(chatId, '❌ Я не знаю ни одной группы.\n\n📌 Перешли мне любое сообщение из группы, где я админ, чтобы я её запомнил.');
-      return res.status(200).send('OK');
+  // === Запоминание группы ===
+  if (msg.chat.type !== 'private' && msg.chat.title) {
+    const groups = await getRaffle('known_groups') || {};
+    groups[chatId] = msg.chat.title;
+    await setRaffle('known_groups', groups);
+  }
+
+  // === /new - начало создания ===
+  if (isAdmin && msg.chat.type === 'private' && text === '/new') {
+    const groups = await getRaffle('known_groups') || {};
+    if (Object.keys(groups).length === 0) {
+      await sendMsg(chatId, '❌ Нет известных групп. Перешли сообщение из группы, где я админ.');
+      return res.status(200).json({ ok: true });
     }
 
     const buttons = [];
-    for (const [id, title] of knownGroups) {
+    for (const [id, title] of Object.entries(groups)) {
       buttons.push([{ text: `🎯 ${title}`, callback_data: `step_group:${id}` }]);
     }
 
     await tg('sendMessage', {
       chat_id: chatId,
-      text: '🎯 *Шаг 1/5:* Выбери группу для перебива:',
+      text: '🎯 *Шаг 1/5:* Выбери группу:',
       parse_mode: 'Markdown',
       reply_markup: { inline_keyboard: buttons }
     });
 
-    creationSteps.set(userId, { step: 'group' });
-    return res.status(200).send('OK');
+    return res.status(200).json({ ok: true });
   }
 
-  // === ОБРАБОТКА КНОПОК (пошаговое создание) ===
-  if (isAdmin && update.callback_query) {
-    const data = update.callback_query.data;
-    const cbChatId = update.callback_query.message.chat.id;
-    const cbUserId = update.callback_query.from.id;
-    const stepData = creationSteps.get(cbUserId) || {};
-
-    await tg('answerCallbackQuery', { callback_query_id: update.callback_query.id });
-
-    // Шаг 1: Выбор группы
-    if (data.startsWith('step_group:')) {
-      const targetChatId = parseInt(data.split(':')[1]);
-      stepData.targetChatId = targetChatId;
-      stepData.step = 'name';
-      creationSteps.set(cbUserId, stepData);
-
-      await sendMsg(cbChatId, '📝 *Шаг 2/5:* Введи название перебива:\n\n_Пример: NFT Розыгрыш 🎁_');
-      return res.status(200).send('OK');
-    }
-
-    return res.status(200).send('OK');
-  }
-
-  // === ПОШАГОВЫЙ ВВОД ДАННЫХ ===
-  if (isAdmin && msg?.chat?.type === 'private') {
-    const stepData = creationSteps.get(userId);
+  // === Пошаговое создание ===
+  if (isAdmin && msg.chat.type === 'private') {
+    const stepData = await getRaffle(`step:${userId}`);
 
     if (stepData) {
-      // Шаг 2: Название
       if (stepData.step === 'name') {
         stepData.name = text;
         stepData.step = 'prize';
-        creationSteps.set(userId, stepData);
-
-        await sendMsg(chatId, '🎁 *Шаг 3/5:* Введи приз:\n\n_Пример: Мишка 🧸 или NFT Gift_');
-        return res.status(200).send('OK');
+        await setRaffle(`step:${userId}`, stepData);
+        await sendMsg(chatId, '🎁 *Шаг 3/5:* Введи приз:\n\n_Пример: Мишка 🧸_');
+        return res.status(200).json({ ok: true });
       }
 
-      // Шаг 3: Приз
       if (stepData.step === 'prize') {
         stepData.prize = text;
         stepData.step = 'time';
-        creationSteps.set(userId, stepData);
-
-        await sendMsg(chatId, '⏳ *Шаг 4/5:* Введи время перебива:\n\n_Примеры: 30 секунд, 1 минута, 1:30_');
-        return res.status(200).send('OK');
+        await setRaffle(`step:${userId}`, stepData);
+        await sendMsg(chatId, '⏳ *Шаг 4/5:* Введи время:\n\n_Примеры: 30 секунд, 1 минута_');
+        return res.status(200).json({ ok: true });
       }
 
-      // Шаг 4: Время
       if (stepData.step === 'time') {
         const seconds = parseTime(text);
         if (!seconds) {
-          await sendMsg(chatId, '❌ Не понял время. Попробуй ещё раз:\n\n_Примеры: 30 секунд, 1 минута, 1:30_');
-          return res.status(200).send('OK');
+          await sendMsg(chatId, '❌ Не понял время. Примеры: 30 секунд, 1 минута');
+          return res.status(200).json({ ok: true });
         }
-
         stepData.seconds = seconds;
         stepData.step = 'stars';
-        creationSteps.set(userId, stepData);
-
-        await sendMsg(chatId, '⭐ *Шаг 5/5:* Установи цену в звёздах (или 0 для бесплатно):\n\n_Пример: 5 или 0_');
-        return res.status(200).send('OK');
+        await setRaffle(`step:${userId}`, stepData);
+        await sendMsg(chatId, '⭐ *Шаг 5/5:* Цена в звёздах (или 0):\n\n_Пример: 5 или 0_');
+        return res.status(200).json({ ok: true });
       }
 
-      // Шаг 5: Звёзды
       if (stepData.step === 'stars') {
         const stars = parseInt(text);
         if (isNaN(stars) || stars < 0) {
-          await sendMsg(chatId, '❌ Введи число (0 или больше). Попробуй ещё раз:');
-          return res.status(200).send('OK');
+          await sendMsg(chatId, '❌ Введи число (0 или больше)');
+          return res.status(200).json({ ok: true });
         }
-
         stepData.starsRequired = stars;
         stepData.step = 'link';
-        creationSteps.set(userId, stepData);
-
-        await sendMsg(chatId, '🔗 *Дополнительно:* Введи ссылку на приз (или напиши "нет"):\n\n_Пример: https://ton.nft/xyz_');
-        return res.status(200).send('OK');
+        await setRaffle(`step:${userId}`, stepData);
+        await sendMsg(chatId, '🔗 Ссылка на приз (или "нет"):\n\n_Пример: https://..._');
+        return res.status(200).json({ ok: true });
       }
 
-      // Шаг 6: Ссылка (опционально)
       if (stepData.step === 'link') {
-        const link = text.toLowerCase() === 'нет' || text.toLowerCase() === 'no' ? null : text;
-        stepData.link = link;
-
-        // Запуск перебива
-        const endTime = Date.now() + stepData.seconds * 1000;
-        const prizeDisplay = stepData.link ? `[${stepData.prize}](${stepData.link})` : stepData.prize;
-        const starsText = stepData.starsRequired > 0 ? `\n⭐ Цена сообщения: ${stepData.starsRequired} звёзд` : '\n✅ Бесплатное участие';
+        const link = (text.toLowerCase() === 'нет' || text.toLowerCase() === 'no') ? null : text;
         
-        const startText = `🔥 *ПЕРЕБИВ СТАРТОВАЛ!* 🔥\n\n📋 Название: ${stepData.name}\n🎁 Приз: ${prizeDisplay}${starsText}\n⏳ Время: ${stepData.seconds} сек\n\n💬 Пиши что угодно, чтобы стать лидером! 🏆`;
+        const endTime = Date.now() + stepData.seconds * 1000;
+        const prizeDisplay = link ? `[${stepData.prize}](${link})` : stepData.prize;
+        const starsText = stepData.starsRequired > 0 ? `\n⭐ Цена: ${stepData.starsRequired} звёзд` : '\n✅ Бесплатно';
+        
+        const startText = `🔥 *ПЕРЕБИВ СТАРТОВАЛ!* 🔥\n\n📋 ${stepData.name}\n🎁 Приз: ${prizeDisplay}${starsText}\n⏳ ${stepData.seconds} сек\n\n💬 Пиши чтобы стать лидером! 🏆`;
 
         const sent = await sendMsg(stepData.targetChatId, startText);
 
@@ -184,9 +241,9 @@ export default async function handler(req, res) {
           await setRaffle(stepData.targetChatId, {
             name: stepData.name,
             prize: stepData.prize,
-            link: stepData.link,
+            link: link,
             seconds: stepData.seconds,
-            endTime,
+            endTime: endTime,
             msgId: sent.result.message_id,
             leader: null,
             leaderId: null,
@@ -194,261 +251,161 @@ export default async function handler(req, res) {
             adminId: userId
           });
 
-          creationSteps.delete(userId);
-          await sendMsg(chatId, `✅ *Перебив запущен!* 🎉\n\n📋 Название: ${stepData.name}\n🎁 Приз: ${stepData.prize}\n⏳ Время: ${stepData.seconds} сек\n⭐ Звёзды: ${stepData.starsRequired}\n\n📍 Группа: ${knownGroups.get(stepData.targetChatId) || 'Неизвестная'}`);
+          await deleteRaffle(`step:${userId}`);
+          await sendMsg(chatId, `✅ Перебив запущен! 🎉\n\n📋 ${stepData.name}\n⏳ ${stepData.seconds} сек\n⭐ ${stepData.starsRequired} звёзд`);
         } else {
-          await sendMsg(chatId, '❌ Не удалось отправить. Добавь бота в группу как админа.');
-          creationSteps.delete(userId);
+          await sendMsg(chatId, '❌ Ошибка. Добавь бота в группу как админа.');
+          await deleteRaffle(`step:${userId}`);
         }
-        return res.status(200).send('OK');
+        return res.status(200).json({ ok: true });
       }
     }
   }
 
-  // === /status - СТАТУС ПЕРЕБИВА ===
+  // === /status ===
   if (isAdmin && text === '/status') {
     const raffle = await getRaffle(chatId);
     if (!raffle) {
-      await sendMsg(chatId, '❌ Нет активного перебива в этой группе.');
-      return res.status(200).send('OK');
+      await sendMsg(chatId, '❌ Нет активного перебива.');
+      return res.status(200).json({ ok: true });
     }
 
-    const now = Date.now();
-    const left = Math.max(0, Math.ceil((raffle.endTime - now) / 1000));
-    const leader = raffle.leader || 'Пока никто 😢';
-    const starsText = raffle.starsRequired > 0 ? `${raffle.starsRequired} ⭐` : 'Бесплатно ✅';
-    
-    const statusText = `📊 *СТАТУС ПЕРЕБИВА* 📊\n\n📋 Название: ${raffle.name}\n🎁 Приз: ${raffle.prize}\n🏆 Лидер: ${leader}\n⏳ Осталось: ${left} сек\n⭐ Цена: ${starsText}\n\n🕐 Запущен: ${new Date(raffle.endTime - raffle.seconds * 1000).toLocaleTimeString()}`;
-    
-    await sendMsg(chatId, statusText);
-    return res.status(200).send('OK');
+    const left = Math.max(0, Math.ceil((raffle.endTime - Date.now()) / 1000));
+    const leader = raffle.leader || 'Никто 😢';
+    await sendMsg(chatId, `📊 *СТАТУС*\n\n📋 ${raffle.name}\n🏆 Лидер: ${leader}\n⏳ Осталось: ${left} сек\n⭐ ${raffle.starsRequired || 0} звёзд`);
+    return res.status(200).json({ ok: true });
   }
 
-  // === /cancel - ОТМЕНА ПЕРЕБИВА ===
+  // === /cancel ===
   if (isAdmin && text === '/cancel') {
     const raffle = await getRaffle(chatId);
     if (!raffle) {
       await sendMsg(chatId, '❌ Нет активного перебива.');
-      return res.status(200).send('OK');
+      return res.status(200).json({ ok: true });
     }
 
-    const leader = raffle.leader || 'Никто';
-    await editMsg(chatId, raffle.msgId, `⛔ *ПЕРЕБИВ ОТМЕНЁН* ⛔\n\nАдминистратор остановил перебив.\n🏆 Последний лидер: ${leader}`);
+    await editMsg(chatId, raffle.msgId, `⛔ *ПЕРЕБИВ ОТМЕНЁН*\n\n🏆 Последний лидер: ${raffle.leader || 'Никто'}`);
     await deleteRaffle(chatId);
-    
-    // Уведомление админу в личку
-    await notifyAdmin(raffle.adminId || userId, `⚠️ *Перебив отменён!*\n\n📋 Название: ${raffle.name}\n📍 Группа: ${knownGroups.get(chatId) || chatId}\n🏆 Последний лидер: ${leader}`);
-    
-    await sendMsg(chatId, '✅ Перебив отменён. Уведомление отправлено.');
-    return res.status(200).send('OK');
+    await sendMsg(raffle.adminId || userId, `⚠️ Перебив отменён: ${raffle.name}`);
+    await sendMsg(chatId, '✅ Перебив отменён.');
+    return res.status(200).json({ ok: true });
   }
 
-  // === /time - ИЗМЕНЕНИЕ ВРЕМЕНИ ===
+  // === /time ===
   if (isAdmin && text.startsWith('/time ')) {
     const raffle = await getRaffle(chatId);
     if (!raffle) {
-      await sendMsg(chatId, '❌ Нет активного перебива в этой группе.');
-      return res.status(200).send('OK');
+      await sendMsg(chatId, '❌ Нет активного перебива.');
+      return res.status(200).json({ ok: true });
     }
 
     const newSeconds = parseTime(text.replace('/time ', ''));
     if (!newSeconds) {
-      await sendMsg(chatId, '❌ Не понял время. Примеры: "15 секунд", "1:30", "1 минута"');
-      return res.status(200).send('OK');
+      await sendMsg(chatId, '❌ Не понял время. Примеры: 30 секунд, 1 минута');
+      return res.status(200).json({ ok: true });
     }
 
-    const oldSeconds = raffle.seconds;
     raffle.endTime = Date.now() + newSeconds * 1000;
     raffle.seconds = newSeconds;
     await setRaffle(chatId, raffle);
 
-    const leader = raffle.leader || 'Пока никто';
-    const starsText = raffle.starsRequired > 0 ? `\n⭐ Цена: ${raffle.starsRequired} звёзд` : '';
-    const newText = `🔥 *ПЕРЕБИВ* 🔥\n\n📋 ${raffle.name}\n🏆 Лидер: ${leader}\n⏳ Новое время: ${newSeconds} сек (было ${oldSeconds})${starsText}\n\n💬 Пиши, чтобы перебить!`;
-
-    try {
-      await editMsg(chatId, raffle.msgId, newText);
-      await sendMsg(chatId, `✅ Время изменено: ${oldSeconds} сек → ${newSeconds} сек ⏱️`);
-    } catch (e) {
-      await sendMsg(chatId, '❌ Не удалось обновить сообщение.');
-    }
-    return res.status(200).send('OK');
+    const newText = `🔥 *ПЕРЕБИВ* 🔥\n\n📋 ${raffle.name}\n🏆 Лидер: ${raffle.leader || 'Никто'}\n⏳ Новое время: ${newSeconds} сек\n⭐ ${raffle.starsRequired || 0} звёзд`;
+    await editMsg(chatId, raffle.msgId, newText);
+    await sendMsg(chatId, `✅ Время изменено на ${newSeconds} сек ⏱️`);
+    return res.status(200).json({ ok: true });
   }
 
-  // === /addtime - ДОБАВИТЬ ВРЕМЯ ===
-  if (isAdmin && text.startsWith('/addtime ')) {
-    const raffle = await getRaffle(chatId);
-    if (!raffle) {
-      await sendMsg(chatId, '❌ Нет активного перебива в этой группе.');
-      return res.status(200).send('OK');
-    }
-
-    const addSeconds = parseTime(text.replace('/addtime ', ''));
-    if (!addSeconds) {
-      await sendMsg(chatId, '❌ Не понял время. Примеры: "30 секунд", "1 минута"');
-      return res.status(200).send('OK');
-    }
-
-    const now = Date.now();
-    const currentLeft = Math.max(0, Math.ceil((raffle.endTime - now) / 1000));
-    raffle.endTime = now + (currentLeft + addSeconds) * 1000;
-    raffle.seconds = currentLeft + addSeconds;
-    await setRaffle(chatId, raffle);
-
-    const leader = raffle.leader || 'Пока никто';
-    const starsText = raffle.starsRequired > 0 ? `\n⭐ Цена: ${raffle.starsRequired} звёзд` : '';
-    const newText = `🔥 *ПЕРЕБИВ* 🔥\n\n📋 ${raffle.name}\n🏆 Лидер: ${leader}\n⏳ Время: +${addSeconds} сек (осталось ${raffle.seconds})${starsText}\n\n💬 Пиши, чтобы перебить!`;
-
-    try {
-      await editMsg(chatId, raffle.msgId, newText);
-      await sendMsg(chatId, `✅ Добавлено ${addSeconds} сек! Теперь осталось: ${raffle.seconds} сек ⏱️`);
-    } catch (e) {
-      await sendMsg(chatId, '❌ Не удалось обновить сообщение.');
-    }
-    return res.status(200).send('OK');
-  }
-
-  // === /stars - ИЗМЕНЕНИЕ ЦЕНЫ В ЗВЁЗДАХ ===
+  // === /stars ===
   if (isAdmin && text.startsWith('/stars ')) {
-    const parts = text.split(' ');
-    if (parts.length < 2) {
-      await sendMsg(chatId, '❌ Формат: /stars <количество>\nПример: /stars 5 или /stars 0');
-      return res.status(200).send('OK');
-    }
-
-    const starsCount = parseInt(parts[1]);
-    if (isNaN(starsCount) || starsCount < 0) {
-      await sendMsg(chatId, '❌ Укажи корректное число звёзд (0 или больше).');
-      return res.status(200).send('OK');
-    }
-
     const raffle = await getRaffle(chatId);
     if (!raffle) {
-      await sendMsg(chatId, '❌ Нет активного перебива в этой группе.');
-      return res.status(200).send('OK');
+      await sendMsg(chatId, '❌ Нет активного перебива.');
+      return res.status(200).json({ ok: true });
+    }
+
+    const starsCount = parseInt(text.split(' ')[1]);
+    if (isNaN(starsCount) || starsCount < 0) {
+      await sendMsg(chatId, '❌ Формат: /stars 5');
+      return res.status(200).json({ ok: true });
     }
 
     const oldStars = raffle.starsRequired || 0;
     raffle.starsRequired = starsCount;
     await setRaffle(chatId, raffle);
 
-    const leader = raffle.leader || 'Пока никто';
-    const starsText = starsCount > 0 ? `${starsCount} ⭐` : 'Бесплатно ✅';
-    const oldStarsText = oldStars > 0 ? `${oldStars} ⭐` : 'Бесплатно';
-    
     const prizeLink = raffle.link ? `[${raffle.prize}](${raffle.link})` : raffle.prize;
-    const newText = `🔥 *ПЕРЕБИВ* 🔥\n\n📋 ${raffle.name}\n🎁 Приз: ${prizeLink}\n🏆 Лидер: ${leader}\n⭐ Новая цена: ${starsText} (было ${oldStarsText})\n⏳ ${raffle.seconds} сек\n\n💬 Пиши, чтобы перебить!`;
-
-    try {
-      await editMsg(chatId, raffle.msgId, newText);
-      await sendMsg(chatId, `✅ Цена изменена: ${oldStars} → ${starsCount} звёзд ⭐`);
-    } catch (e) {
-      await sendMsg(chatId, '❌ Не удалось обновить сообщение.');
-    }
-    return res.status(200).send('OK');
+    const newText = `🔥 *ПЕРЕБИВ* 🔥\n\n📋 ${raffle.name}\n🎁 Приз: ${prizeLink}\n🏆 Лидер: ${raffle.leader || 'Никто'}\n⭐ Цена: ${starsCount} звёзд (было ${oldStars})\n⏳ ${raffle.seconds} сек`;
+    await editMsg(chatId, raffle.msgId, newText);
+    await sendMsg(chatId, `✅ Цена: ${oldStars} → ${starsCount} звёзд ⭐`);
+    return res.status(200).json({ ok: true });
   }
 
-  // === /winner - ВРУЧНУЮ ОБЪЯВИТЬ ПОБЕДИТЕЛЯ ===
+  // === /winner ===
   if (isAdmin && text.startsWith('/winner')) {
     const raffle = await getRaffle(chatId);
     if (!raffle) {
       await sendMsg(chatId, '❌ Нет активного перебива.');
-      return res.status(200).send('OK');
+      return res.status(200).json({ ok: true });
     }
 
     const parts = text.split(' ');
-    let winner = raffle.leader || 'Никто';
-    
-    if (parts.length >= 2) {
-      winner = parts.slice(1).join(' ');
-    }
-
+    const winner = parts.length >= 2 ? parts.slice(1).join(' ') : (raffle.leader || 'Никто');
     const prizeLink = raffle.link ? `[${raffle.prize}](${raffle.link})` : raffle.prize;
-    const starsInfo = raffle.starsRequired > 0 ? `\n⭐ Цена была: ${raffle.starsRequired} звёзд` : '';
-    
-    const finalText = `🎉 *ПЕРЕБИВ ЗАВЕРШЁН!* 🎉\n\n🏆 Победитель: ${winner}\n🎁 Приз: ${prizeLink}${starsInfo}\n\n✨ Поздравляем! ✨`;
-    
-    await editMsg(chatId, raffle.msgId, finalText);
+
+    await editMsg(chatId, raffle.msgId, `🎉 *ПЕРЕБИВ ЗАВЕРШЁН!* 🎉\n\n🏆 Победитель: ${winner}\n🎁 Приз: ${prizeLink}`);
     await deleteRaffle(chatId);
-    
-    // Уведомление админу
-    await notifyAdmin(raffle.adminId || userId, `🏆 *Победитель определён!*\n\n📋 Перебив: ${raffle.name}\n🏆 Победитель: ${winner}\n🎁 Приз: ${raffle.prize}\n📍 Группа: ${knownGroups.get(chatId) || chatId}`);
-    
-    await sendMsg(chatId, '✅ Победитель объявлен! Уведомление отправлено.');
-    return res.status(200).send('OK');
+    await sendMsg(raffle.adminId || userId, `🏆 Победитель: ${winner} в перебиве ${raffle.name}`);
+    await sendMsg(chatId, '✅ Победитель объявлен!');
+    return res.status(200).json({ ok: true });
   }
 
-  // === /restart - ПЕРЕЗАПУСК ПЕРЕБИВА ===
+  // === /restart ===
   if (isAdmin && text === '/restart') {
     const raffle = await getRaffle(chatId);
     if (!raffle) {
-      await sendMsg(chatId, '❌ Нет активного перебива для перезапуска.');
-      return res.status(200).send('OK');
+      await sendMsg(chatId, '❌ Нет перебива для перезапуска.');
+      return res.status(200).json({ ok: true });
     }
 
     const endTime = Date.now() + raffle.seconds * 1000;
     const prizeDisplay = raffle.link ? `[${raffle.prize}](${raffle.link})` : raffle.prize;
-    const starsText = raffle.starsRequired > 0 ? `\n⭐ Цена сообщения: ${raffle.starsRequired} звёзд` : '\n✅ Бесплатное участие';
-    
-    const startText = `🔄 *ПЕРЕБИВ ПЕРЕЗАПУЩЕН!* 🔄\n\n📋 Название: ${raffle.name}\n🎁 Приз: ${prizeDisplay}${starsText}\n⏳ Время: ${raffle.seconds} сек\n\n💬 Пиши что угодно, чтобы стать лидером! 🏆`;
+    const starsText = raffle.starsRequired > 0 ? `\n⭐ ${raffle.starsRequired} звёзд` : '\n✅ Бесплатно';
 
-    const sent = await sendMsg(chatId, startText);
+    const sent = await sendMsg(chatId, `🔄 *ПЕРЕБИВ ПЕРЕЗАПУЩЕН!* 🔄\n\n📋 ${raffle.name}\n🎁 Приз: ${prizeDisplay}${starsText}\n⏳ ${raffle.seconds} сек`);
 
     if (sent.ok) {
-      await setRaffle(chatId, {
-        ...raffle,
-        endTime,
-        msgId: sent.result.message_id,
-        leader: null,
-        leaderId: null
-      });
-
-      await sendMsg(chatId, `✅ Перебив перезапущен! ⏱️ ${raffle.seconds} сек`);
-    } else {
-      await sendMsg(chatId, '❌ Не удалось перезапустить.');
+      await setRaffle(chatId, { ...raffle, endTime, msgId: sent.result.message_id, leader: null, leaderId: null });
+      await sendMsg(chatId, `✅ Перезапущен! ⏱️ ${raffle.seconds} сек`);
     }
-    return res.status(200).send('OK');
+    return res.status(200).json({ ok: true });
   }
 
-  // === ЛОГИКА ПЕРЕБИВА В ГРУППЕ ===
+  // === ЛОГИКА ПЕРЕБИВА ===
   const raffle = await getRaffle(chatId);
-  if (raffle && msg?.from && !msg.from.is_bot) {
-    const now = Date.now();
-    const left = Math.ceil((raffle.endTime - now) / 1000);
+  if (raffle && msg.from && !msg.from.is_bot) {
+    const left = Math.ceil((raffle.endTime - Date.now()) / 1000);
 
-    // Время вышло - автоматическое завершение
     if (left <= 0) {
       const prizeLink = raffle.link ? `[${raffle.prize}](${raffle.link})` : raffle.prize;
       const winner = raffle.leader || 'Никто 😢';
-      const starsInfo = raffle.starsRequired > 0 ? `\n⭐ Цена была: ${raffle.starsRequired} звёзд` : '';
-      
-      const finalText = `🎉 *ПЕРЕБИВ ЗАВЕРШЁН!* 🎉\n\n🏆 Победитель: ${winner}\n🎁 Приз: ${prizeLink}${starsInfo}\n\n✨ Поздравляем! ✨`;
-      
-      await editMsg(chatId, raffle.msgId, finalText);
+      await editMsg(chatId, raffle.msgId, `🎉 *ПЕРЕБИВ ЗАВЕРШЁН!* 🎉\n\n🏆 Победитель: ${winner}\n🎁 Приз: ${prizeLink}`);
       await deleteRaffle(chatId);
-      
-      // Уведомление админу в личку
-      await notifyAdmin(raffle.adminId || ADMIN_IDS[0], `🏆 *Перебив завершён автоматически!*\n\n📋 Название: ${raffle.name}\n🏆 Победитель: ${winner}\n🎁 Приз: ${raffle.prize}\n📍 Группа: ${knownGroups.get(chatId) || chatId}\n⏳ Длительность: ${raffle.seconds} сек`);
-      
-      return res.status(200).send('OK');
+      await sendMsg(raffle.adminId || ADMIN_IDS[0], `🏆 Перебив завершён: ${raffle.name}, победитель: ${winner}`);
+      return res.status(200).json({ ok: true });
     }
 
-    // Игнорируем текущего лидера
-    if (raffle.leaderId === userId) return res.status(200).send('OK');
+    if (raffle.leaderId === userId) {
+      return res.status(200).json({ ok: true });
+    }
 
-    // Новый лидер!
-    const oldLeader = raffle.leader || 'Никто';
     raffle.leader = `@${msg.from.username || msg.from.first_name}`;
     raffle.leaderId = userId;
     await setRaffle(chatId, raffle);
 
     const starsText = raffle.starsRequired > 0 ? ` | ⭐ ${raffle.starsRequired}` : '';
-    const newText = `🔥 *ПЕРЕБИВ* 🔥\n\n📋 ${raffle.name}\n🏆 Новый лидер: ${raffle.leader} (был ${oldLeader})\n⏳ Осталось: ${left} сек${starsText}\n\n💬 Пиши, чтобы перебить!`;
-    
-    try {
-      await editMsg(chatId, raffle.msgId, newText);
-    } catch (e) {}
+    const newText = `🔥 *ПЕРЕБИВ* 🔥\n\n📋 ${raffle.name}\n🏆 Новый лидер: ${raffle.leader}\n⏳ Осталось: ${left} сек${starsText}`;
+    await editMsg(chatId, raffle.msgId, newText);
   }
 
-  res.status(200).send('OK');
+  return res.status(200).json({ ok: true });
 }
