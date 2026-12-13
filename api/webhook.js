@@ -1,3 +1,8 @@
+export const config = {
+  api: {
+    bodyParser: true,
+  },
+};
 import { kv } from '@vercel/kv';
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
